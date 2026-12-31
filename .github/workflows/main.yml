@@ -16,6 +16,20 @@ jobs:
           mkdir -p src
           unzip -o android_passport_nfc_lan.zip -d src
 
+      - name: Apply licensing patch
+        run: |
+          python3 - <<'PY'
+          import base64, gzip, json, pathlib
+          raw = pathlib.Path("license-patch.b64").read_text(encoding="utf-8")
+          patch = json.loads(gzip.decompress(base64.b64decode("".join(raw.split()))).decode("utf-8"))
+          root = pathlib.Path("src/android_passport_nfc_lan")
+          for rel, content in patch.items():
+              target = root / rel
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_text(content, encoding="utf-8")
+          print("Applied", len(patch), "licensing files")
+          PY
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
