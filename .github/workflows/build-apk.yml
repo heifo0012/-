@@ -1,0 +1,60 @@
+name: Build APK from zip
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip project
+        run: |
+          mkdir -p src
+          unzip -o android_passport_nfc_lan.zip -d src
+
+      - name: Apply licensing patch
+        run: |
+          python3 - <<'PY'
+          import base64, gzip, json, pathlib, re
+          raw = pathlib.Path("license-patch.b64").read_text(encoding="utf-8")
+          patch = json.loads(gzip.decompress(base64.b64decode("".join(raw.split()))).decode("utf-8"))
+          root = pathlib.Path("src/android_passport_nfc_lan")
+          for rel, content in patch.items():
+              target = root / rel
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_text(content, encoding="utf-8")
+          cfg = root / "app/src/main/java/com/example/passportnfc/LicensingConfig.kt"
+          s = cfg.read_text(encoding="utf-8")
+          s = re.sub(r'DEFAULT_SERVER_URL = "[^"]*"', 'DEFAULT_SERVER_URL = "http://nas.cqyyj.com:18766"', s)
+          cfg.write_text(s, encoding="utf-8")
+          print("Applied", len(patch), "licensing files")
+          print([l for l in s.splitlines() if "DEFAULT_SERVER_URL" in l])
+          PY
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          APP_DIR=$(dirname "$(find src -name 'settings.gradle.kts' | head -n 1)")
+          echo "Building in: $APP_DIR"
+          cd "$APP_DIR"
+          gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: passport-nfc-debug-apk
+          path: src/**/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
