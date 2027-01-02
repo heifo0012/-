@@ -142,7 +142,9 @@ function createLicense({ durationDays = cfg.licenseDays, maxDevices = 1, note = 
   }
   state.licenses[id] = lic
   return lic
-}function send(res, status, obj) {
+}
+
+function send(res, status, obj) {
   const body = Buffer.from(JSON.stringify(obj), 'utf8')
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -250,7 +252,323 @@ function requireAdmin(req) {
   if (!cfg.adminToken) return false
   const auth = req.headers.authorization || ''
   return auth === `Bearer ${cfg.adminToken}`
-}async function handle(req, res) {
+}
+
+const ADMIN_HTML = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>授权管理后台</title>
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--line:#e5e7eb;--text:#111827;--muted:#6b7280;--brand:#2563eb;--ok:#059669;--warn:#d97706;--bad:#dc2626}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text)}
+header{background:#111827;color:#fff;padding:14px 24px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}
+h1{font-size:17px;margin:0;font-weight:600}
+.tokenbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input,button{font:inherit}
+input{padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--text)}
+header input{background:#1f2937;border-color:#374151;color:#fff;min-width:240px}
+button{padding:6px 12px;border-radius:6px;border:1px solid var(--line);background:#fff;cursor:pointer;color:var(--text)}
+button.primary{background:var(--brand);border-color:var(--brand);color:#fff}
+button.danger{color:var(--bad);border-color:#fecaca}
+button:hover{filter:brightness(.97)}
+main{max-width:1100px;margin:20px auto;padding:0 16px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:16px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.stat b{display:block;font-size:22px;line-height:1.3}
+.stat span{color:var(--muted);font-size:12px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+h2{font-size:15px;margin:0 0 10px}
+.form{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end}
+.form label{display:flex;flex-direction:column;font-size:12px;color:var(--muted);gap:4px}
+.form label.grow{flex:1;min-width:180px}
+.tabs{display:flex;gap:8px;margin-bottom:12px;align-items:center}
+.tabs button.active{background:#111827;color:#fff;border-color:#111827}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+th{color:var(--muted);font-weight:500;font-size:12px;white-space:nowrap}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+.badge{display:inline-block;padding:1px 8px;border-radius:999px;font-size:12px;border:1px solid transparent;white-space:nowrap}
+.b-ok{background:#ecfdf5;color:var(--ok);border-color:#a7f3d0}
+.b-warn{background:#fffbeb;color:var(--warn);border-color:#fde68a}
+.b-bad{background:#fef2f2;color:var(--bad);border-color:#fecaca}
+.b-mut{background:#f3f4f6;color:var(--muted);border-color:#e5e7eb}
+.muted{color:var(--muted);font-size:12px}
+.row-actions{display:flex;gap:6px;flex-wrap:wrap}
+.row-actions button{padding:2px 8px;font-size:12px}
+.empty{color:var(--muted);padding:20px;text-align:center}
+#genOut{margin-top:12px}
+.gen-item{display:flex;gap:8px;align-items:center;padding:6px 10px;border:1px dashed #bfdbfe;background:#eff6ff;border-radius:8px;margin-bottom:6px}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#111827;color:#fff;padding:8px 16px;border-radius:8px;opacity:0;transition:opacity .2s;pointer-events:none;font-size:13px}
+#toast.show{opacity:.95}
+@media (max-width:640px){header input{min-width:150px}th,td{padding:6px}}
+</style>
+</head>
+<body>
+<header>
+  <h1>护照 NFC · 授权管理</h1>
+  <div class="tokenbar">
+    <input id="token" type="password" placeholder="管理员令牌 ADMIN_TOKEN" autocomplete="off">
+    <button id="saveToken" class="primary">保存并加载</button>
+    <span id="conn" class="muted"></span>
+  </div>
+</header>
+<main>
+  <section class="stats" id="stats"></section>
+  <section class="panel">
+    <h2>生成授权码</h2>
+    <div class="form">
+      <label>数量<input id="gCount" type="number" min="1" max="100" value="1" style="width:80px"></label>
+      <label>有效天数<input id="gDays" type="number" min="1" value="365" style="width:100px"></label>
+      <label>绑定设备数<input id="gDev" type="number" min="1" value="1" style="width:100px"></label>
+      <label class="grow">备注<input id="gNote" type="text" placeholder="例如：张三 / 订单号"></label>
+      <button id="gen" class="primary">生成</button>
+    </div>
+    <div id="genOut"></div>
+  </section>
+  <section class="panel">
+    <div class="tabs">
+      <button data-tab="lic" class="active">授权码</button>
+      <button data-tab="dev">设备</button>
+      <button id="reload" style="margin-left:auto">刷新</button>
+    </div>
+    <div id="licPane"></div>
+    <div id="devPane" hidden></div>
+  </section>
+</main>
+<div id="toast"></div>
+<script>
+(function(){
+  'use strict';
+  var token = localStorage.getItem('pnl_admin_token') || '';
+  var LIC = [];
+  var DEV = {};
+  var DAY = 86400000;
+
+  function $(id){ return document.getElementById(id); }
+  function el(tag, cls, text){ var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = text; return e; }
+  function toast(msg){ var t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(function(){ t.classList.remove('show'); }, 1800); }
+  function pad(n){ return n < 10 ? '0' + n : '' + n; }
+  function fmt(ms){ if (!ms) return '—'; var d = new Date(ms); return d.getFullYear() + '-' + pad(d.getMonth()+1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()); }
+  function licById(id){ for (var i = 0; i < LIC.length; i++) if (LIC[i].id === id) return LIC[i]; return null; }
+
+  function api(path, opts){
+    opts = opts || {};
+    var headers = { 'Authorization': 'Bearer ' + token };
+    if (opts.body) headers['Content-Type'] = 'application/json';
+    opts.headers = headers;
+    return fetch(path, opts).then(function(r){
+      return r.json().then(function(j){
+        if (!r.ok) { var e = new Error((j && j.error) || ('HTTP ' + r.status)); e.code = j && j.error; throw e; }
+        return j;
+      });
+    });
+  }
+
+  function copyText(text){
+    function fallback(){
+      var ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(ta);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function(){ toast('已复制 ' + text); }, function(){ fallback(); toast('已复制 ' + text); });
+    } else { fallback(); toast('已复制 ' + text); }
+  }
+
+  function licStatus(l){
+    var now = Date.now();
+    if (l.revoked) return { label: '已吊销', cls: 'b-bad' };
+    if (!l.expiresAt) return { label: '未激活', cls: 'b-mut' };
+    if (l.expiresAt <= now) return { label: '已过期', cls: 'b-bad' };
+    return { label: '已激活 · 剩 ' + Math.ceil((l.expiresAt - now) / DAY) + ' 天', cls: 'b-ok' };
+  }
+
+  function devStatus(d){
+    var now = Date.now();
+    if (d.blocked) return { label: '已封禁', cls: 'b-bad' };
+    if (d.licenseId) {
+      var l = licById(d.licenseId);
+      if (l && !l.revoked && l.expiresAt > now) return { label: '已激活', cls: 'b-ok' };
+      return { label: '已过期', cls: 'b-bad' };
+    }
+    if (d.trialEndsAt > now) return { label: '试用中 · 剩 ' + Math.ceil((d.trialEndsAt - now) / DAY) + ' 天', cls: 'b-warn' };
+    return { label: '已过期', cls: 'b-mut' };
+  }
+
+  function renderStats(){
+    var box = $('stats'); box.textContent = '';
+    var now = Date.now();
+    var active = 0, unused = 0, revoked = 0, expired = 0;
+    LIC.forEach(function(l){
+      if (l.revoked) revoked++;
+      else if (!l.expiresAt) unused++;
+      else if (l.expiresAt > now) active++;
+      else expired++;
+    });
+    var devs = Object.keys(DEV);
+    var trial = 0, dactive = 0;
+    devs.forEach(function(k){
+      var d = DEV[k];
+      if (d.blocked) return;
+      if (d.licenseId) { var l = licById(d.licenseId); if (l && !l.revoked && l.expiresAt > now) dactive++; }
+      else if (d.trialEndsAt > now) trial++;
+    });
+    var items = [
+      ['授权码总数', LIC.length],
+      ['已激活', active],
+      ['未激活', unused],
+      ['已吊销 / 过期', revoked + expired],
+      ['设备总数', devs.length],
+      ['试用中设备', trial],
+      ['授权设备', dactive]
+    ];
+    items.forEach(function(it){
+      var c = el('div', 'stat');
+      c.appendChild(el('b', '', String(it[1])));
+      c.appendChild(el('span', '', it[0]));
+      box.appendChild(c);
+    });
+  }
+
+  function renderLicenses(){
+    var pane = $('licPane'); pane.textContent = '';
+    if (!LIC.length) { pane.appendChild(el('div', 'empty', '还没有授权码，在上面生成一个。')); return; }
+    var sorted = LIC.slice().sort(function(a, b){ return b.createdAt - a.createdAt; });
+    var table = el('table');
+    var thead = el('thead'); var tr = el('tr');
+    ['授权码', '状态', '备注', '绑定设备', '创建时间', '到期时间', '操作'].forEach(function(h){ tr.appendChild(el('th', '', h)); });
+    thead.appendChild(tr); table.appendChild(thead);
+    var tbody = el('tbody');
+    sorted.forEach(function(l){
+      var row = el('tr');
+      var st = licStatus(l);
+      var cCode = el('td'); cCode.appendChild(el('code', '', l.id)); row.appendChild(cCode);
+      var cSt = el('td'); cSt.appendChild(el('span', 'badge ' + st.cls, st.label)); row.appendChild(cSt);
+      row.appendChild(el('td', 'muted', l.note || '—'));
+      row.appendChild(el('td', '', l.devices.length + ' / ' + l.maxDevices));
+      row.appendChild(el('td', 'muted', fmt(l.createdAt)));
+      row.appendChild(el('td', 'muted', l.expiresAt ? fmt(l.expiresAt) : '激活后 ' + l.durationDays + ' 天'));
+      var cAct = el('td'); var wrap = el('div', 'row-actions');
+      var bCopy = el('button', '', '复制'); bCopy.onclick = function(){ copyText(l.id); };
+      wrap.appendChild(bCopy);
+      if (l.devices.length) {
+        var bUnbind = el('button', '', '解绑设备');
+        bUnbind.onclick = function(){
+          if (!confirm('解绑 ' + l.id + ' 的所有设备？解绑后该码可绑定到新设备，已激活的到期时间不变。')) return;
+          api('/admin/unbind', { method: 'POST', body: JSON.stringify({ code: l.id }) }).then(function(){ toast('已解绑'); load(); }, function(e){ toast('失败：' + e.message); });
+        };
+        wrap.appendChild(bUnbind);
+      }
+      if (!l.revoked) {
+        var bRevoke = el('button', 'danger', '吊销');
+        bRevoke.onclick = function(){
+          if (!confirm('吊销 ' + l.id + '？吊销后该码立即失效，且绑定设备会被封禁。')) return;
+          api('/admin/revoke', { method: 'POST', body: JSON.stringify({ code: l.id }) }).then(function(){ toast('已吊销'); load(); }, function(e){ toast('失败：' + e.message); });
+        };
+        wrap.appendChild(bRevoke);
+      }
+      cAct.appendChild(wrap); row.appendChild(cAct);
+      tbody.appendChild(row);
+    });
+    table.appendChild(tbody);
+    pane.appendChild(table);
+  }
+
+  function renderDevices(){
+    var pane = $('devPane'); pane.textContent = '';
+    var keys = Object.keys(DEV).sort(function(a, b){ return (DEV[b].lastCheckAt || 0) - (DEV[a].lastCheckAt || 0); });
+    if (!keys.length) { pane.appendChild(el('div', 'empty', '还没有设备上报。')); return; }
+    var table = el('table');
+    var thead = el('thead'); var tr = el('tr');
+    ['设备 ID', '状态', '绑定授权码', '试用到期', '最后校验', '操作'].forEach(function(h){ tr.appendChild(el('th', '', h)); });
+    thead.appendChild(tr); table.appendChild(thead);
+    var tbody = el('tbody');
+    keys.forEach(function(k){
+      var d = DEV[k]; var row = el('tr'); var st = devStatus(d);
+      var cId = el('td'); var codeEl = el('code', '', k.slice(0, 8) + '…'); codeEl.title = k; cId.appendChild(codeEl); row.appendChild(cId);
+      var cSt = el('td'); cSt.appendChild(el('span', 'badge ' + st.cls, st.label)); row.appendChild(cSt);
+      var cLic = el('td'); if (d.licenseId) cLic.appendChild(el('code', '', d.licenseId)); else cLic.appendChild(el('span', 'muted', '—')); row.appendChild(cLic);
+      row.appendChild(el('td', 'muted', d.trialEndsAt ? fmt(d.trialEndsAt) : '—'));
+      row.appendChild(el('td', 'muted', d.lastCheckAt ? fmt(d.lastCheckAt) : '—'));
+      var cAct = el('td'); var wrap = el('div', 'row-actions');
+      var bCopy = el('button', '', '复制 ID'); bCopy.onclick = function(){ copyText(k); };
+      wrap.appendChild(bCopy); cAct.appendChild(wrap); row.appendChild(cAct);
+      tbody.appendChild(row);
+    });
+    table.appendChild(tbody);
+    pane.appendChild(table);
+  }
+
+  function render(){ renderStats(); renderLicenses(); renderDevices(); }
+
+  function setConn(text, bad){ var c = $('conn'); c.textContent = text; c.style.color = bad ? '#fca5a5' : '#86efac'; }
+
+  function load(){
+    if (!token) { setConn('请先填写管理员令牌', true); render(); return; }
+    setConn('加载中…', false);
+    Promise.all([api('/admin/licenses'), api('/admin/devices')]).then(function(res){
+      LIC = res[0].licenses || [];
+      DEV = res[1].devices || {};
+      setConn('已连接 · 数据已更新', false);
+      render();
+    }, function(e){
+      if (e.code === 'UNAUTHORIZED') setConn('令牌不正确', true);
+      else setConn('连接失败：' + e.message, true);
+    });
+  }
+
+  $('saveToken').onclick = function(){
+    token = $('token').value.trim();
+    if (token) localStorage.setItem('pnl_admin_token', token); else localStorage.removeItem('pnl_admin_token');
+    load();
+  };
+  $('token').addEventListener('keydown', function(e){ if (e.key === 'Enter') $('saveToken').onclick(); });
+
+  $('reload').onclick = load;
+
+  $('gen').onclick = function(){
+    var count = Math.max(1, Math.min(100, Number($('gCount').value) || 1));
+    var days = Math.max(1, Number($('gDays').value) || 365);
+    var devs = Math.max(1, Number($('gDev').value) || 1);
+    var note = $('gNote').value.trim();
+    api('/admin/licenses', { method: 'POST', body: JSON.stringify({ count: count, durationDays: days, maxDevices: devs, note: note }) }).then(function(res){
+      var out = $('genOut'); out.textContent = '';
+      (res.licenses || []).forEach(function(l){
+        var item = el('div', 'gen-item');
+        item.appendChild(el('code', '', l.id));
+        item.appendChild(el('span', 'muted', l.durationDays + ' 天 · ' + l.maxDevices + ' 台设备' + (l.note ? ' · ' + l.note : '')));
+        var b = el('button', 'primary', '复制'); b.onclick = function(){ copyText(l.id); };
+        item.appendChild(b);
+        out.appendChild(item);
+      });
+      toast('已生成 ' + (res.licenses || []).length + ' 个授权码');
+      load();
+    }, function(e){ toast('生成失败：' + e.message); });
+  };
+
+  Array.prototype.forEach.call(document.querySelectorAll('.tabs button[data-tab]'), function(btn){
+    btn.onclick = function(){
+      var tab = btn.getAttribute('data-tab');
+      Array.prototype.forEach.call(document.querySelectorAll('.tabs button[data-tab]'), function(b){ b.classList.toggle('active', b === btn); });
+      $('licPane').hidden = tab !== 'lic';
+      $('devPane').hidden = tab !== 'dev';
+    };
+  });
+
+  $('token').value = token;
+  load();
+})();
+</script>
+</body>
+</html>
+`
+
+async function handle(req, res) {
   state = loadJson(stateFile, state)
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`)
   const route = url.pathname
@@ -352,7 +670,9 @@ function requireAdmin(req) {
       ...st,
       ticket: ticketForStatus(st, body.deviceId),
     })
-  }if (req.method === 'POST' && route === '/api/check') {
+  }
+
+  if (req.method === 'POST' && route === '/api/check') {
     if (rateLimited(ip, 180, 60 * 1000)) return send(res, 429, { error: 'RATE_LIMIT' })
     const body = await readBody(req)
     if (!validDeviceId(body.deviceId) || !validCert(body.appCert)) {
@@ -388,6 +708,20 @@ function requireAdmin(req) {
       await persist()
     }
     return send(res, 200, { status: 'deactivated', serverNow: Date.now() })
+  }
+
+  if (req.method === 'GET' && (route === '/admin' || route === '/admin/')) {
+    const html = Buffer.from(ADMIN_HTML, 'utf8')
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': html.length,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+    })
+    return res.end(html)
   }
 
   if (route.startsWith('/admin/')) {
