@@ -59,6 +59,25 @@ const stateFile = path.join(cfg.dataDir, 'state.json')
 
 fs.mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 })
 
+const adminFile = path.join(cfg.dataDir, 'admin.json')
+let adminCred = loadJson(adminFile, null)
+function hashPass(pass, salt) {
+  return crypto.scryptSync(pass, salt, 32).toString('hex')
+}
+function verifyLogin(user, pass) {
+  if (typeof user !== 'string' || typeof pass !== 'string' || !cfg.adminToken) return false
+  if (!safeEqual(user, cfg.adminUser)) return false
+  if (adminCred && adminCred.hash && adminCred.salt) {
+    return safeEqual(hashPass(pass, adminCred.salt), adminCred.hash)
+  }
+  return safeEqual(pass, cfg.adminPass)
+}
+function setAdminPassword(newPass) {
+  const salt = crypto.randomBytes(16).toString('hex')
+  adminCred = { username: cfg.adminUser, salt, hash: hashPass(newPass, salt), updatedAt: Date.now() }
+  atomicWrite(adminFile, adminCred)
+}
+
 function atomicWrite(file, obj) {
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { mode: 0o600 })
@@ -348,6 +367,13 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 #app{display:none}
 #app.show{display:block}
 header .muted{color:#9ca3af}
+.modal-mask{position:fixed;inset:0;background:rgba(17,24,39,.45);display:none;align-items:center;justify-content:center;padding:16px}
+.modal-mask.show{display:flex}
+.modal{background:var(--card);border-radius:12px;padding:22px;width:100%;max-width:340px;box-shadow:0 12px 40px rgba(0,0,0,.2)}
+.modal label{display:block;font-size:12px;color:var(--muted);margin:0 0 4px}
+.modal input{width:100%;margin-bottom:12px;padding:8px 10px}
+.modal .btns{display:flex;gap:8px;justify-content:flex-end}
+#pwdErr{color:var(--bad);font-size:12px;min-height:18px;margin-bottom:6px}
 @media (max-width:640px){header input{min-width:150px}th,td{padding:6px}}
 </style>
 </head>
@@ -369,6 +395,7 @@ header .muted{color:#9ca3af}
   <h1>护照 NFC · 授权管理</h1>
   <div class="tokenbar">
     <span id="conn" class="muted"></span>
+    <button id="changePwd">修改密码</button>
     <button id="logout">退出登录</button>
   </div>
 </header>
@@ -395,6 +422,22 @@ header .muted{color:#9ca3af}
     <div id="devPane" hidden></div>
   </section>
 </main>
+</div>
+<div id="pwdModal" class="modal-mask">
+  <form id="pwdForm" class="modal">
+    <h2>修改管理员密码</h2>
+    <label for="oldPwd">当前密码</label>
+    <input id="oldPwd" type="password" autocomplete="current-password" required>
+    <label for="newPwd">新密码（至少 6 位）</label>
+    <input id="newPwd" type="password" autocomplete="new-password" required minlength="6">
+    <label for="newPwd2">确认新密码</label>
+    <input id="newPwd2" type="password" autocomplete="new-password" required minlength="6">
+    <div id="pwdErr"></div>
+    <div class="btns">
+      <button type="button" id="pwdCancel">取消</button>
+      <button type="submit" class="primary">保存</button>
+    </div>
+  </form>
 </div>
 <div id="toast"></div>
 <script>
@@ -543,6 +586,7 @@ header .muted{color:#9ca3af}
     var pane = $('devPane'); pane.textContent = '';
     var keys = Object.keys(DEV).sort(function(a, b){ return (DEV[b].lastCheckAt || 0) - (DEV[a].lastCheckAt || 0); });
     if (!keys.length) { pane.appendChild(el('div', 'empty', '还没有设备上报。')); return; }
+    pane.appendChild(el('div', 'muted', '说明：试用中设备尚未绑定授权码；在手机 App 输入授权码激活后，会显示为「已激活」并计入「授权设备」。'));
     var table = el('table');
     var thead = el('thead'); var tr = el('tr');
     ['设备 ID', '状态', '绑定授权码', '试用到期', '最后校验', '操作'].forEach(function(h){ tr.appendChild(el('th', '', h)); });
@@ -627,6 +671,35 @@ header .muted{color:#9ca3af}
     clearSession(); LIC = []; DEV = {}; render();
     showApp(false); $('loginErr').textContent = ''; $('p').value = '';
   };
+
+  $('changePwd').onclick = function(){
+    $('pwdErr').textContent = ''; $('oldPwd').value = ''; $('newPwd').value = ''; $('newPwd2').value = '';
+    $('pwdModal').classList.add('show');
+  };
+  $('pwdCancel').onclick = function(){ $('pwdModal').classList.remove('show'); };
+  $('pwdForm').addEventListener('submit', function(ev){
+    ev.preventDefault();
+    $('pwdErr').textContent = '';
+    var op = $('oldPwd').value, np = $('newPwd').value, np2 = $('newPwd2').value;
+    if (np.length < 6) { $('pwdErr').textContent = '新密码至少 6 位'; return; }
+    if (np !== np2) { $('pwdErr').textContent = '两次输入的新密码不一致'; return; }
+    fetch('/admin/change-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+      body: JSON.stringify({ currentPassword: op, newPassword: np })
+    }).then(function(r){
+      return r.json().then(function(j){ return { ok: r.ok, j: j }; });
+    }).then(function(x){
+      if (!x.ok) {
+        $('pwdErr').textContent = (x.j && x.j.error === 'INVALID_CREDENTIALS') ? '当前密码不正确' : ((x.j && x.j.error) || '修改失败');
+        return;
+      }
+      $('pwdModal').classList.remove('show');
+      clearSession(); showApp(false);
+      $('loginErr').textContent = '密码已修改，请用新密码登录';
+      toast('密码已修改');
+    }, function(e){ $('pwdErr').textContent = '网络错误：' + e.message; });
+  });
 
   $('reload').onclick = load;
 
@@ -825,7 +898,7 @@ async function handle(req, res) {
   if (req.method === 'POST' && route === '/admin/login') {
     if (rateLimited(ip, 10, 60 * 1000)) return send(res, 429, { error: 'RATE_LIMIT' })
     const body = await readBody(req)
-    if (!safeEqual(String(body.username || ''), cfg.adminUser) || !safeEqual(String(body.password || ''), cfg.adminPass)) {
+    if (!verifyLogin(String(body.username || ''), String(body.password || ''))) {
       return send(res, 401, { error: 'INVALID_CREDENTIALS' })
     }
     const sessionToken = createSession()
@@ -839,6 +912,17 @@ async function handle(req, res) {
       const auth = req.headers.authorization || ''
       if (auth.startsWith('Bearer ')) sessions.delete(auth.slice(7))
       return send(res, 200, { ok: true })
+    }
+
+    if (req.method === 'POST' && route === '/admin/change-password') {
+      const body = await readBody(req)
+      const oldPass = String(body.currentPassword || '')
+      const newPass = String(body.newPassword || '')
+      if (!verifyLogin(cfg.adminUser, oldPass)) return send(res, 401, { error: 'INVALID_CREDENTIALS' })
+      if (newPass.length < 6 || newPass.length > 128) return send(res, 400, { error: 'WEAK_PASSWORD' })
+      setAdminPassword(newPass)
+      sessions.clear()
+      return send(res, 200, { ok: true, message: '密码已修改，请重新登录' })
     }
 
     if (req.method === 'POST' && route === '/admin/licenses') {
