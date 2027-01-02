@@ -21,6 +21,37 @@ const cfg = {
     .filter(Boolean),
   maxTrialsPerIpPerDay: Number(process.env.MAX_TRIALS_PER_IP_PER_DAY || 20),
   maxBodyBytes: 16 * 1024,
+  adminUser: process.env.ADMIN_USER || 'admin',
+  adminPass: process.env.ADMIN_PASS || (
+    process.env.ADMIN_TOKEN
+      ? crypto.createHash('sha256').update(`${process.env.ADMIN_TOKEN}:passport-nfc-admin-login`).digest('hex').slice(0, 16)
+      : ''
+  ),
+  sessionTtlMs: 7 * DAY,
+}
+
+const sessions = new Map()
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false
+  const ba = Buffer.from(a, 'utf8')
+  const bb = Buffer.from(b, 'utf8')
+  if (ba.length !== bb.length) return false
+  return crypto.timingSafeEqual(ba, bb)
+}
+function createSession() {
+  const token = crypto.randomBytes(24).toString('hex')
+  sessions.set(token, Date.now() + cfg.sessionTtlMs)
+  if (sessions.size > 500) {
+    const now = Date.now()
+    for (const [k, v] of sessions) if (v <= now) sessions.delete(k)
+  }
+  return token
+}
+function validSession(token) {
+  const exp = sessions.get(token)
+  if (!exp) return false
+  if (exp <= Date.now()) { sessions.delete(token); return false }
+  return true
 }
 
 const keysFile = path.join(cfg.dataDir, 'keys.json')
@@ -249,9 +280,11 @@ function ticketForStatus(st, deviceId) {
 }
 
 function requireAdmin(req) {
-  if (!cfg.adminToken) return false
+  if (!cfg.adminToken || !cfg.adminPass) return false
   const auth = req.headers.authorization || ''
-  return auth === `Bearer ${cfg.adminToken}`
+  if (!auth.startsWith('Bearer ')) return false
+  const bearer = auth.slice(7)
+  return safeEqual(bearer, cfg.adminToken) || validSession(bearer)
 }
 
 const ADMIN_HTML = `<!doctype html>
@@ -303,16 +336,40 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
 .gen-item{display:flex;gap:8px;align-items:center;padding:6px 10px;border:1px dashed #bfdbfe;background:#eff6ff;border-radius:8px;margin-bottom:6px}
 #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#111827;color:#fff;padding:8px 16px;border-radius:8px;opacity:0;transition:opacity .2s;pointer-events:none;font-size:13px}
 #toast.show{opacity:.95}
+[hidden]{display:none!important}
+.login-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+.login-card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:28px;width:100%;max-width:360px;box-shadow:0 8px 30px rgba(17,24,39,.06)}
+.login-card h1{font-size:19px;color:var(--text);margin:0 0 4px}
+.login-card p{margin:0 0 18px;color:var(--muted);font-size:13px}
+.login-card label{display:block;font-size:12px;color:var(--muted);margin:0 0 4px}
+.login-card input{width:100%;margin-bottom:14px;padding:9px 11px}
+.login-card button{width:100%;padding:9px}
+#loginErr{color:var(--bad);font-size:13px;min-height:20px;margin-top:8px}
+#app{display:none}
+#app.show{display:block}
+header .muted{color:#9ca3af}
 @media (max-width:640px){header input{min-width:150px}th,td{padding:6px}}
 </style>
 </head>
 <body>
+<div id="loginView" class="login-wrap">
+  <form id="loginForm" class="login-card">
+    <h1>护照 NFC · 授权管理</h1>
+    <p>请输入管理员账号和密码登录</p>
+    <label for="u">用户名</label>
+    <input id="u" type="text" autocomplete="username" required>
+    <label for="p">密码</label>
+    <input id="p" type="password" autocomplete="current-password" required>
+    <button id="loginBtn" class="primary" type="submit">登录</button>
+    <div id="loginErr"></div>
+  </form>
+</div>
+<div id="app">
 <header>
   <h1>护照 NFC · 授权管理</h1>
   <div class="tokenbar">
-    <input id="token" type="password" placeholder="管理员令牌 ADMIN_TOKEN" autocomplete="off">
-    <button id="saveToken" class="primary">保存并加载</button>
     <span id="conn" class="muted"></span>
+    <button id="logout">退出登录</button>
   </div>
 </header>
 <main>
@@ -338,11 +395,14 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
     <div id="devPane" hidden></div>
   </section>
 </main>
+</div>
 <div id="toast"></div>
 <script>
 (function(){
   'use strict';
-  var token = localStorage.getItem('pnl_admin_token') || '';
+  var SESSION_KEY = 'pnl_admin_session';
+  var token = '';
+  try { token = sessionStorage.getItem(SESSION_KEY) || localStorage.getItem(SESSION_KEY) || ''; } catch (e) {}
   var LIC = [];
   var DEV = {};
   var DAY = 86400000;
@@ -507,27 +567,66 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
   function render(){ renderStats(); renderLicenses(); renderDevices(); }
 
   function setConn(text, bad){ var c = $('conn'); c.textContent = text; c.style.color = bad ? '#fca5a5' : '#86efac'; }
+  function showApp(ok){ $('loginView').hidden = !!ok; $('app').classList.toggle('show', !!ok); }
+  function saveSession(t){
+    token = t;
+    try { localStorage.setItem(SESSION_KEY, t); } catch (e) {}
+    try { sessionStorage.setItem(SESSION_KEY, t); } catch (e) {}
+  }
+  function clearSession(){
+    token = '';
+    try { localStorage.removeItem(SESSION_KEY); } catch (e) {}
+    try { sessionStorage.removeItem(SESSION_KEY); } catch (e) {}
+  }
 
   function load(){
-    if (!token) { setConn('请先填写管理员令牌', true); render(); return; }
+    if (!token) { showApp(false); return; }
     setConn('加载中…', false);
     Promise.all([api('/admin/licenses'), api('/admin/devices')]).then(function(res){
       LIC = res[0].licenses || [];
       DEV = res[1].devices || {};
       setConn('已连接 · 数据已更新', false);
       render();
+      showApp(true);
     }, function(e){
-      if (e.code === 'UNAUTHORIZED') setConn('令牌不正确', true);
-      else setConn('连接失败：' + e.message, true);
+      if (e.code === 'UNAUTHORIZED') {
+        clearSession(); showApp(false);
+        $('loginErr').textContent = '登录已过期，请重新登录';
+      } else setConn('连接失败：' + e.message, true);
     });
   }
 
-  $('saveToken').onclick = function(){
-    token = $('token').value.trim();
-    if (token) localStorage.setItem('pnl_admin_token', token); else localStorage.removeItem('pnl_admin_token');
-    load();
+  $('loginForm').addEventListener('submit', function(ev){
+    ev.preventDefault();
+    $('loginErr').textContent = '';
+    var u = $('u').value.trim(), p = $('p').value;
+    $('loginBtn').disabled = true;
+    fetch('/admin/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: u, password: p })
+    }).then(function(r){
+      return r.json().then(function(j){ return { ok: r.ok, j: j }; });
+    }).then(function(x){
+      $('loginBtn').disabled = false;
+      if (!x.ok) {
+        $('loginErr').textContent = (x.j && x.j.error === 'INVALID_CREDENTIALS') ? '用户名或密码错误' : ((x.j && x.j.error) || '登录失败');
+        return;
+      }
+      saveSession(x.j.sessionToken);
+      $('p').value = '';
+      load();
+    }, function(e){
+      $('loginBtn').disabled = false;
+      $('loginErr').textContent = '网络错误：' + e.message;
+    });
+  });
+
+  $('logout').onclick = function(){
+    api('/admin/logout', { method: 'POST' }).catch(function(){});
+    clearSession(); LIC = []; DEV = {}; render();
+    showApp(false); $('loginErr').textContent = ''; $('p').value = '';
   };
-  $('token').addEventListener('keydown', function(e){ if (e.key === 'Enter') $('saveToken').onclick(); });
 
   $('reload').onclick = load;
 
@@ -560,7 +659,6 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:
     };
   });
 
-  $('token').value = token;
   load();
 })();
 </script>
@@ -724,8 +822,24 @@ async function handle(req, res) {
     return res.end(html)
   }
 
+  if (req.method === 'POST' && route === '/admin/login') {
+    if (rateLimited(ip, 10, 60 * 1000)) return send(res, 429, { error: 'RATE_LIMIT' })
+    const body = await readBody(req)
+    if (!safeEqual(String(body.username || ''), cfg.adminUser) || !safeEqual(String(body.password || ''), cfg.adminPass)) {
+      return send(res, 401, { error: 'INVALID_CREDENTIALS' })
+    }
+    const sessionToken = createSession()
+    return send(res, 200, { sessionToken, expiresAt: Date.now() + cfg.sessionTtlMs, username: cfg.adminUser })
+  }
+
   if (route.startsWith('/admin/')) {
     if (!requireAdmin(req)) return send(res, 401, { error: 'UNAUTHORIZED' })
+
+    if (req.method === 'POST' && route === '/admin/logout') {
+      const auth = req.headers.authorization || ''
+      if (auth.startsWith('Bearer ')) sessions.delete(auth.slice(7))
+      return send(res, 200, { ok: true })
+    }
 
     if (req.method === 'POST' && route === '/admin/licenses') {
       const body = await readBody(req)
